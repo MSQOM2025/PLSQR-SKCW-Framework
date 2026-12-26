@@ -21,6 +21,7 @@ Matrix-free Krylov regularization for large-scale **inverse retarded stochastic 
   - **Example 6**: Verification of the $s > 1/2$ spectral phase transition under strong Itô forcing ($\mathrm{amp}_2 = 0.25$) on a jump-and-spike target vs. $s = 0$, left-only HDP, $s = 0.20$, and tridiagonal $H^1$,
   - **Example 7**: Non-separable smooth Gaussian kernel ($R_0 = 16$, $R_{\mathrm{tot}} = 18$) up to $N = 131,072$,
   - **Tripartite Error, Baselines, & Sensitivity**: Projection-based error decomposition, baseline comparisons (CGLS, Tikhonov-LSQR, Left-Only HDP, Tridiagonal $H^1$, Hybrid GK DP/GCV), and 5-seed hyperparameter sensitivity.
+  -  `run_applied_and_spectral_addons.py`: Generates the empirical spectral phase-transition verification (`Fig_Spectral_Phase_Transition.pdf`) and the delayed viscoelastic Prony relaxation case study (`Example8_Viscoelastic.pdf`) at $N = 32,768$.
 
 ## Requirements
 
