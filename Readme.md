@@ -1,4 +1,4 @@
-# # Preconditioned Matrix-Free Krylov Regularization with $L^2$-Orthonormal Multiwavelets for Large-Scale Inverse Delayed Stochastic Itô–Volterra Systems
+# Preconditioned Matrix-Free Krylov Regularization with $L^2$-Orthonormal Multiwavelets for Large-Scale Inverse Delayed Stochastic Itô–Volterra Systems
 
 Matrix-free Krylov regularization for large-scale inverse delayed stochastic Itô–Volterra integral equations using an $L^2([0,1])$-orthonormal Alpert-type multiwavelet basis, $\mathcal{O}(RN)$ prefix-sum operator evaluation, exact $\mathcal{O}(R^2N)$ left row equilibration, right dyadic Sobolev/Besov scaling $\mathbf{D}_S^{-1} = \operatorname{diag}(2^{-js})$, and an adapted Morozov discrepancy stopping rule (DP).
 
