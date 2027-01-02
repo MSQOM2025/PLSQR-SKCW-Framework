@@ -1,12 +1,24 @@
-Method,Iterations,StopReason,RelError,Time_s
-"PLSQR--ML-SKCW (s=0.20, DSC)",30,DSC,4.423030e-02,0.0797
-Unprecond. LSQR/CGLS + DSC,49,DSC,9.846241e-02,0.1201
-"Tikhonov-LSQR (lam=1e-03, lim=300)",300,max_iter,2.620009e-01,0.7429
-"Tikhonov-LSQR (lam=1e-02, lim=300)",300,max_iter,9.169629e-02,0.8730
-"Tikhonov-LSQR (lam=1e-02, lim=30)",30,max_iter,1.184145e-01,0.0752
-"Tikhonov-LSQR (lam=5e-02, lim=300)",162,tol(A^Tr),1.128260e-01,0.4056
-"HDP-Tikhonov-LSQR (lam=5e-03, lim=300)",233,tol(A^Tr),3.170169e-02,0.5937
-"HDP-Tikhonov-LSQR (lam=5e-03, lim=30)",30,max_iter,5.198732e-02,0.0774
-"HDP-Tikhonov-LSQR (lam=1e-02, lim=300)",134,tol(A^Tr),6.570791e-02,0.3360
-"HDP-Tikhonov-LSQR (lam=1e-02, lim=30)",30,max_iter,7.317081e-02,0.0770
-"HDP-Tikhonov-LSQR (lam=2e-02, lim=300)",80,tol(A^Tr),1.124306e-01,0.2016
+Method	Iterations	StopReason	RelError	Time_s
+Panel A: LSQR | Two-sided (s=0.20)	30	DP	4.35E-02	0.0833
+Panel A: LSQR | None	53	DP	9.39E-02	0.171
+Panel A: LSQR | Left-only (s=0)	21	DP	9.71E-02	0.0596
+Panel A: LSQR | Right-only (s=0.20)	34	DP	9.04E-02	0.1023
+Panel A: Tikhonov-LSQR | Left-only (lam=1e-2)	176	grad. tol.	9.12E-02	0.4606
+Panel A: Hybrid GK | Two-sided (DP)	33	DP (auto)	5.70E-02	0.1084
+Panel A: Hybrid GK | Two-sided (GCV)	18	GCV (auto)	1.25E-01	0.055
+Panel A: Tikhonov-LSQR | None (lam=1e-02, lim=300)	300	max. iter.	9.16E-02	0.7346
+Panel A: Tikhonov-LSQR | None (lam=1e-02, lim=30)	30	max. iter.	1.15E-01	0.0755
+Panel A: Tikhonov-LSQR | Two-sided (lam=5e-03, lim=300)	230	grad. tol.	3.16E-02	0.5811
+Panel A: Tikhonov-LSQR | Two-sided (lam=5e-03, lim=30)	30	max. iter.	5.15E-02	0.0779
+Panel A: Tikhonov-LSQR | Two-sided (lam=1e-02, lim=300)	134	grad. tol.	6.55E-02	0.341
+Panel B: LSQR | Two-sided (s=0.55)	33	DP	1.56E-01	0.0849
+Panel B: LSQR | Right-only (s=0.55)	77	DP	5.55E-02	0.1888
+Panel B: LSQR | Left-only (s=0)	21	DP	6.86E-01	0.0592
+Panel B: Tikhonov-LSQR | Left-only (lam=5e-3)	300	max. iter.	6.56E-01	0.7572
+Panel B: LSQR | Tridiag. H^1 (s=1)	22	DP	2.31E-01	0.1203
+Panel B: Hybrid GK | Two-sided (DP)	38	DP (auto)	1.61E-01	0.1121
+Panel B: Hybrid GK | Two-sided (GCV)	17	GCV (auto)	2.86E-01	0.0518
+Panel B: Hybrid GK | None (GCV)	13	GCV (auto)	7.01E-01	0.0385
+Panel B: Tikhonov-LSQR | None (lam=1e-02)	300	max. iter.	6.09E-01	0.7463
+Panel B: Tikhonov-LSQR | Two-sided (lam=5e-03, lim=300)	123	grad. tol.	1.75E-01	0.3123
+Panel B: Tikhonov-LSQR | Two-sided (lam=5e-03, lim=33)	33	max. iter.	1.82E-01	0.0846
