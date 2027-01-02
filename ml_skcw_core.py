@@ -511,7 +511,14 @@ def make_two_sided_operator(op: RetardedSIVIEOperator, hdp: TwoSidedHDP) -> Line
         rmatvec=lambda u: d_s_inv * op.rmatvec(w_left * u),
     )
 
-
+def make_right_only_operator(op: RetardedSIVIEOperator, d_s_inv: np.ndarray) -> LinearOperator:
+    """Right-only dyadic scaling operator A_w D_S^{-1} (without D_L^{-1})."""
+    return LinearOperator(
+        dtype=float,
+        shape=op.shape,
+        matvec=lambda y: op.matvec(d_s_inv * y),
+        rmatvec=lambda u: d_s_inv * op.rmatvec(u),
+    )
 # ============================================================================
 # 4. O(N) Tridiagonal H^1 (s = 1) Right Preconditioner Baseline
 # ============================================================================
