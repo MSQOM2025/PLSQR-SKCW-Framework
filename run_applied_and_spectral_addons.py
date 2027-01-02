@@ -1,9 +1,8 @@
 """
 run_applied_and_spectral_addons.py
-Generates:
-  1. Fig_Spectral_Phase_Transition.pdf (early visual proof of Theorem 4 / Corollary 1 at N=1024)
-  2. Example8_Viscoelastic.pdf + console table (Delayed Viscoelastic Prony Relaxation Recovery at N=32,768)
-Uses the existing ml_skcw_core.py and non-inverse-crime reference generator.
+Unified addon script generating:
+  1. Fig_Spectral_Phase_Transition.pdf (Theorem 4 empirical verification with large print fonts)
+  2. Example8_Viscoelastic.pdf + console table (oracle-free, includes Right-Only ablation)
 """
 
 from __future__ import annotations
@@ -16,8 +15,10 @@ from ml_skcw_core import (
     build_local_basis,
     RetardedSIVIEOperator,
     SeparableKernel,
+    build_sobolev_weights,
     build_two_sided_hdp,
     make_two_sided_operator,
+    make_right_only_operator,
     build_h1_preconditioner,
     make_h1_operator,
     solve_plsqr_dsc,
@@ -29,63 +30,100 @@ from run_upgraded_benchmarks import (
     EPS_S,
 )
 
+plt.rcParams.update({
+    "font.size": 10.5,
+    "axes.titlesize": 11.5,
+    "axes.labelsize": 11.0,
+    "xtick.labelsize": 10.0,
+    "ytick.labelsize": 10.0,
+    "legend.fontsize": 9.2,
+})
+
 OUT_DIR = Path(__file__).resolve().parent
 
 
-def generate_spectral_phase_figure():
-    print("\n--- Generating Early Spectral Intuition Figure (N=1024, amp2=0.25) ---")
-    k, p, tau = 9, 4, 0.1
+def make_theorem4_phase_figure():
+    print("\n--- Generating Theorem 4 Spectral Phase-Transition Figure ---")
+    p, tau, amp2 = 4, 0.1, 0.25
     basis = build_local_basis(p)
-    rng = np.random.default_rng(7)
     z_fn = lambda t: np.zeros_like(t)
-    op, *_ = build_reference_problem(
-        k, p, tau, lambda t: np.sin(2.0 * np.pi * t), z_fn, z_fn, rng,
-        amp2=0.25, basis=basis, k_ref=12
-    )
-    op_det = RetardedSIVIEOperator(
-        k, p, tau=tau, K0=op.K0, K1=op.K1, K2=op.K2,
-        dW=np.zeros_like(op.dW), T_end=1.0, basis=basis
-    )
-    A_w = op.assemble_explicit_for_diagnostics()
-    A_w_det = op_det.assemble_explicit_for_diagnostics()
+    s_vals = [0.00, 0.20, 0.50, 0.55, 0.65]
+    styles = {
+        0.00: ("k--^", r"$s = 0.00$ (diverges)"),
+        0.20: ("r-o", r"$s = 0.20$ ($< 1/2$)"),
+        0.50: ("m-.d", r"$s = 0.50$ (critical)"),
+        0.55: ("b-s", r"$s = 0.55$ ($> 1/2$)"),
+        0.65: ("g-v", r"$s = 0.65$ ($> 1/2$)"),
+    }
 
-    hdp0 = build_two_sided_hdp(op, s=0.0)
-    sv_det0 = np.linalg.svd(hdp0.w_left[:, None] * A_w_det, compute_uv=False)
-    sv_tot0 = np.linalg.svd(hdp0.w_left[:, None] * A_w, compute_uv=False)
+    k_vals = [4, 5, 6, 7, 8, 9, 10]
+    seeds = [7, 19, 31]
+    N_vals = [(1 << (k - 1)) * p for k in k_vals]
 
-    hdp55 = build_two_sided_hdp(op, s=0.55)
-    sv_det55 = np.linalg.svd((hdp55.w_left[:, None] * A_w_det) * hdp55.d_s_inv[None, :], compute_uv=False)
-    sv_tot55 = np.linalg.svd((hdp55.w_left[:, None] * A_w) * hdp55.d_s_inv[None, :], compute_uv=False)
+    spec_rms = {s: [] for s in s_vals}
+    frob_lvl = {s: np.zeros(k_vals[-1] - 1) for s in s_vals}
 
-    idx = np.arange(1, op.N + 1)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.1))
-    ax1.semilogy(idx, sv_det0, "k-", lw=1.7, label=r"Deterministic core $\sigma_i(\widetilde{\mathbf{A}}_{\mathrm{det}})$")
-    ax1.semilogy(idx, sv_tot0, "r--", lw=1.4, label=r"Full Itô operator $\sigma_i(\widetilde{\mathbf{A}})$")
-    ax1.set_title(r"(a) Unstabilized Spectrum ($s = 0.00 \leq 1/2$)")
-    ax1.set_xlabel("Singular Value Index $i$")
-    ax1.set_ylabel("Singular Value")
-    ax1.legend(fontsize=8.5)
+    for k in k_vals:
+        sq_spec = {s: 0.0 for s in s_vals}
+        for sd in seeds:
+            rng = np.random.default_rng(sd + 100 * k)
+            op, *_ = build_reference_problem(
+                k, p, tau, lambda t: np.sin(2.0 * np.pi * t), z_fn, z_fn, rng,
+                amp2=amp2, basis=basis, k_ref=max(k + 2, 12)
+            )
+            op_det = RetardedSIVIEOperator(
+                k, p, tau=tau, K0=op.K0, K1=op.K1, K2=op.K2,
+                dW=np.zeros_like(op.dW), T_end=1.0, basis=basis
+            )
+            A_stoch = op.assemble_explicit_for_diagnostics() - op_det.assemble_explicit_for_diagnostics()
+            hdp_base = build_two_sided_hdp(op, s=0.0)
+            A_stoch_L = hdp_base.w_left[:, None] * A_stoch
+
+            for s in s_vals:
+                d_s_inv = build_sobolev_weights(k, p, s=s)
+                sn = np.linalg.norm(A_stoch_L * d_s_inv[None, :], ord=2)
+                sq_spec[s] += sn ** 2
+                if k == k_vals[-1]:
+                    for j in range(1, k):
+                        st = (1 << (j - 1)) * p
+                        en = (1 << j) * p
+                        fn = np.linalg.norm(A_stoch_L[:, st:en], ord="fro") * (2.0 ** (-j * s))
+                        frob_lvl[s][j - 1] += fn ** 2
+
+        for s in s_vals:
+            spec_rms[s].append(np.sqrt(sq_spec[s] / len(seeds)))
+        if k == k_vals[-1]:
+            for s in s_vals:
+                frob_lvl[s] = np.sqrt(frob_lvl[s] / len(seeds))
+
+    j_axis = np.arange(1, k_vals[-1])
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.4))
+    for s in s_vals:
+        st, lbl = styles[s]
+        ax1.semilogy(j_axis, frob_lvl[s], st, lw=1.9, markersize=5.5, label=lbl)
+        ax2.loglog(N_vals, spec_rms[s], st, lw=1.9, markersize=5.5, label=lbl)
+
+    ax1.set_title(r"(a) Level-Wise Stochastic Energy ($N = 2,048$)")
+    ax1.set_xlabel("Dyadic Wavelet Level $j$")
+    ax1.set_ylabel(r"$\left(\mathbb{E}\|\mathbf{A}_{L,\mathrm{stoch}}^{(j)}\mathbf{D}_{S,j}^{-1}\|_F^2\right)^{1/2}$")
+    ax1.set_xticks(j_axis)
+    ax1.legend(loc="lower left")
     ax1.grid(True, which="both", alpha=0.25)
 
-    ax2.semilogy(idx, sv_det55, "k-", lw=1.7, label=r"Deterministic core $\sigma_i(\widetilde{\mathbf{A}}_{\mathrm{det}})$")
-    ax2.semilogy(idx, sv_tot55, "b--", lw=1.5, label=r"Full Itô operator $\sigma_i(\widetilde{\mathbf{A}})$")
-    ax2.set_title(r"(b) Stabilized Spectrum ($s = 0.55 > 1/2$)")
-    ax2.set_xlabel("Singular Value Index $i$")
-    ax2.set_ylabel("Singular Value")
-    ax2.legend(fontsize=8.5)
+    ax2.set_title(r"(b) Stochastic Spectral Norm Scaling ($K_2 = 0.25$)")
+    ax2.set_xlabel("System Dimension $N$")
+    ax2.set_ylabel(r"$\left(\mathbb{E}\|\widetilde{\mathbf{A}}_{\mathrm{stoch}}\|_2^2\right)^{1/2}$")
+    ax2.legend(loc="upper left")
     ax2.grid(True, which="both", alpha=0.25)
 
     fig.tight_layout()
     fig.savefig(OUT_DIR / "Fig_Spectral_Phase_Transition.pdf", bbox_inches="tight")
     plt.close(fig)
-
-    half = op.N // 2
-    print(f"Trailing max perturbation (i >= N/2) at s=0.00: {np.max(np.abs(sv_tot0[half:] - sv_det0[half:])):.4e}")
-    print(f"Trailing max perturbation (i >= N/2) at s=0.55: {np.max(np.abs(sv_tot55[half:] - sv_det55[half:])):.4e}")
+    for s in s_vals:
+        print(f"s={s:.2f} | N=32: {spec_rms[s][0]:.4e} -> N=2048: {spec_rms[s][-1]:.4e}")
 
 
 def viscoelastic_loading(t: np.ndarray) -> np.ndarray:
-    """Physical strain-rate protocol: cyclic loading + step hold + localized impact pulse."""
     return (
         0.6 * np.sin(2.0 * np.pi * t)
         + 0.5 * ((t >= 0.15) & (t <= 0.55)).astype(float)
@@ -103,7 +141,6 @@ def run_viscoelastic_case_study():
     M_int = 1 << (k - 1)
     M_ref = 1 << (k_ref - 1)
     m_sub = 1 << (k_ref - k)
-    h = T_end / M_int
     h_ref = T_end / M_ref
 
     dW_ref = rng.normal(0.0, np.sqrt(h_ref), size=M_ref)
@@ -122,7 +159,6 @@ def run_viscoelastic_case_study():
     t_del = t_ref - tau
     x_del_ref = np.where(t_del < 0.0, 0.0, viscoelastic_loading(t_del))
 
-    # 3-term Prony-series viscoelastic relaxation modulus: 1.0 + 2.5*exp(-2.5*(t-s)) + 1.5*exp(-8.0*(t-s))
     a00, b00, b00_ref = np.ones_like(t_grid), np.ones_like(t_grid), np.ones_like(t_ref)
     a01, b01, b01_ref = 2.5 * np.exp(-2.5 * (t_grid - 0.5)), np.exp(2.5 * (t_grid - 0.5)), np.exp(2.5 * (t_ref - 0.5))
     a02, b02, b02_ref = 1.5 * np.exp(-8.0 * (t_grid - 0.5)), np.exp(8.0 * (t_grid - 0.5)), np.exp(8.0 * (t_ref - 0.5))
@@ -134,7 +170,6 @@ def run_viscoelastic_case_study():
         + _eval_ref_cumulative_term(a02, b02_ref, x_ref, basis.w_ref, h_ref, v_idx, theta)
     )
 
-    # Delayed feedback K1 (tau = 0.10) & thermal/microstructural stochastic perturbation K2 (amp2 = 0.20)
     a1, b1, b1_ref = 0.8 * np.exp(-2.0 * (t_grid - 0.5)), np.exp(2.0 * (t_grid - 0.5)), np.exp(2.0 * (t_ref - 0.5))
     K1 = SeparableKernel([a1], [b1])
     g_k1 = _eval_ref_cumulative_term(a1, b1_ref, x_del_ref, basis.w_ref, h_ref, v_idx, theta)
@@ -154,7 +189,9 @@ def run_viscoelastic_case_study():
 
     x_true = viscoelastic_loading(t_grid).ravel()
     norm_x = float(np.linalg.norm(x_true))
-    delta_tau = amp2 * np.sqrt(abs(tau - op.d_shift * op.h)) * float(np.sqrt(np.mean(x_true ** 2)))
+    # Oracle-free ||X||_MS estimate: ||b_w_noisy||_2 / K0(0,0) with K0(t,t)=5.0
+    rms_x_obs = float(np.linalg.norm(b_w_noisy)) / 5.0
+    delta_tau = amp2 * np.sqrt(abs(tau - op.d_shift * op.h)) * rms_x_obs
     delta_prior = float(np.hypot(noise_std, delta_tau))
 
     def eval_err(c_sol):
@@ -172,6 +209,12 @@ def run_viscoelastic_case_study():
     r_left = solve_plsqr_dsc(A_left, h_left.w_left * b_w_noisy, h_left.d_s_inv, delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200)
     t_left = time.perf_counter() - t0
     _, e_left = eval_err(r_left.c_sol)
+
+    d_s55 = build_sobolev_weights(k, p, s=0.55)
+    t0 = time.perf_counter()
+    r_ro55 = solve_plsqr_dsc(make_right_only_operator(op, d_s55), b_w_noisy, d_s55, delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200)
+    t_ro55 = time.perf_counter() - t0
+    x_ro55, e_ro55 = eval_err(r_ro55.c_sol)
 
     h_20 = build_two_sided_hdp(op, s=0.20)
     A_20 = make_two_sided_operator(op, h_20)
@@ -194,31 +237,33 @@ def run_viscoelastic_case_study():
     t_55 = time.perf_counter() - t0
     x_55, e_55 = eval_err(r_55.c_sol)
 
-    print(f"Raw+DSC (s=0):          m*={r_raw.m_stop:3d} | RelErr={e_raw:.4e} | {t_raw:.4f}s")
-    print(f"Left-Only HDP (s=0):    m*={r_left.m_stop:3d} | RelErr={e_left:.4e} | {t_left:.4f}s")
-    print(f"Two-Sided HDP (s=0.20): m*={r_20.m_stop:3d} | RelErr={e_20:.4e} | {t_20:.4f}s")
+    print(f"None (s=0):             m*={r_raw.m_stop:3d} | RelErr={e_raw:.4e} | {t_raw:.4f}s")
+    print(f"Left-only (s=0):        m*={r_left.m_stop:3d} | RelErr={e_left:.4e} | {t_left:.4f}s")
+    print(f"Right-only (s=0.55):    m*={r_ro55.m_stop:3d} | RelErr={e_ro55:.4e} | {t_ro55:.4f}s")
+    print(f"Two-sided (s=0.20):     m*={r_20.m_stop:3d} | RelErr={e_20:.4e} | {t_20:.4f}s")
     print(f"Tridiagonal H^1 (s=1):  m*={r_h1.m_stop:3d} | RelErr={e_h1:.4e} | {t_h1:.4f}s")
-    print(f"PLSQR-ML-SKCW (s=0.55): m*={r_55.m_stop:3d} | RelErr={e_55:.4e} | {t_55:.4f}s")
+    print(f"Two-sided (s=0.55):     m*={r_55.m_stop:3d} | RelErr={e_55:.4e} | {t_55:.4f}s")
 
     t_vec = t_grid.ravel()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.6, 4.2))
-    ax1.plot(t_vec, x_true, "k-", lw=1.6, label="Exact Strain-Rate Loading")
-    ax1.plot(t_vec, x_20, "r-", alpha=0.45, lw=0.7, label=r"$s = 0.20$ ($s < 1/2$)")
-    ax1.plot(t_vec, x_55, "b--", lw=1.4, label=r"PLSQR ($s = 0.55 > 1/2$)")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.4))
+    ax1.plot(t_vec, x_true, "k-", lw=1.7, label="Exact Loading")
+    ax1.plot(t_vec, x_20, "r-", alpha=0.45, lw=0.7, label=r"Two-sided ($s = 0.20 < 1/2$)")
+    ax1.plot(t_vec, x_55, "b--", lw=1.5, label=r"Two-sided ($s = 0.55 > 1/2$)")
     ax1.set_title(r"(a) Viscoelastic Loading Recovery ($N = 32,768$)")
     ax1.set_xlabel(r"$t$")
     ax1.set_ylabel(r"Strain Rate $X(t)$")
-    ax1.legend(fontsize=8.5)
+    ax1.legend()
     ax1.grid(alpha=0.25)
 
     zoom = (t_vec >= 0.50) & (t_vec <= 0.80)
-    ax2.plot(t_vec[zoom], x_true[zoom], "k-", lw=1.7, label="Exact Step + Impact")
-    ax2.plot(t_vec[zoom], x_h1[zoom], "g-.", lw=1.3, label=r"Tridiagonal $H^1$ ($s = 1$)")
-    ax2.plot(t_vec[zoom], x_55[zoom], "b--", lw=1.5, label=r"PLSQR ($s = 0.55$)")
+    ax2.plot(t_vec[zoom], x_true[zoom], "k-", lw=1.8, label="Exact Step + Impact")
+    ax2.plot(t_vec[zoom], x_h1[zoom], "g-.", lw=1.4, label=r"Tridiagonal $H^1$ ($s = 1$)")
+    ax2.plot(t_vec[zoom], x_55[zoom], "b--", lw=1.5, label=r"Two-sided ($s = 0.55$)")
+    ax2.plot(t_vec[zoom], x_ro55[zoom], "c:", lw=1.7, label=r"Right-only ($s = 0.55$)")
     ax2.set_title(r"(b) Hold-Release & Impact Pulse ($t \in [0.50, 0.80]$)")
     ax2.set_xlabel(r"$t$")
     ax2.set_ylabel(r"Strain Rate $X(t)$")
-    ax2.legend(fontsize=8.5)
+    ax2.legend()
     ax2.grid(alpha=0.25)
 
     fig.tight_layout()
@@ -227,5 +272,5 @@ def run_viscoelastic_case_study():
 
 
 if __name__ == "__main__":
-    generate_spectral_phase_figure()
+    make_theorem4_phase_figure()
     run_viscoelastic_case_study()
