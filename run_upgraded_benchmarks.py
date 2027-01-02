@@ -1,18 +1,11 @@
 """
 run_upgraded_benchmarks.py
-Complete, non-inverse-crime benchmark suite aligned with the updated theory:
-- Reference forward data generated on a fine mesh k_ref >= k + 2 using continuous X(t),
-  exact delay t - tau, true history phi, and Brownian-bridge sub-increments.
-- Exact timing separated from tracemalloc overhead.
-- Examples 1-5: Ensemble consistency, 3-way conditioning, semi-convergence, scalability
-  up to N = 262,144, and spectral retention.
-- Example 6: Strong Ito (amp2=0.25) on multi-scale Jump + 220 Hz localized burst,
-  showing BOTH why coarse N<=2048 fails (E_proj is large) AND why s > 1/2 is mandatory
-  at large N (comparing against s=0, s=0.20, Left-Only, and tridiagonal H^1 s=1).
-- Example 7: Non-separable Gaussian kernel (R_0=12 via Chebyshev expansion) up to N=131,072.
-- Section 7.7/7.8: Genuine tripartite error decomposition (E_proj, E_R, E_S), full
-  baseline comparison (including Left-Only HDP, H^1, and Hybrid Golub-Kahan DP/GCV),
-  and 5-seed hyperparameter sensitivity + CSV exports.
+Complete, oracle-free, non-inverse-crime benchmark suite:
+- Reference forward data generated on fine mesh k_ref >= k + 2.
+- Oracle-free ||X||_MS estimate in delta_tau using ||b_w_noisy||_2 / K0_diag_min.
+- Includes Right-Only (D_S^-1 only) ablation across Examples 4, 6, 7 and Table 7.
+- Includes strong-Ito (amp2=0.25) 5-seed sensitivity to s in [0.45, 0.70].
+- Enlarged publication-grade fonts and unified DP/Precond. figure labels.
 """
 
 from __future__ import annotations
@@ -21,7 +14,7 @@ import csv
 import time
 import tracemalloc
 from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional
 import numpy as np
 import scipy.sparse.linalg as spla
 import matplotlib.pyplot as plt
@@ -37,12 +30,22 @@ from ml_skcw_core import (
     build_sobolev_weights,
     build_two_sided_hdp,
     make_two_sided_operator,
+    make_right_only_operator,
     build_h1_preconditioner,
     make_h1_operator,
     solve_plsqr_dsc,
     solve_hybrid_gk,
     run_self_tests,
 )
+
+plt.rcParams.update({
+    "font.size": 10.5,
+    "axes.titlesize": 11.5,
+    "axes.labelsize": 11.0,
+    "xtick.labelsize": 10.0,
+    "ytick.labelsize": 10.0,
+    "legend.fontsize": 9.2,
+})
 
 OUT_DIR = Path(__file__).resolve().parent
 
@@ -75,7 +78,6 @@ def _eval_ref_cumulative_term(
     dW_ref: Optional[np.ndarray] = None,
     dW_local: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Evaluate a(t) * int_0^t b(s) x(s) d(s or W) at solver collocation nodes via k_ref mesh."""
     M_ref = x_ref.shape[0]
     g_ref = b_ref * x_ref
     if not stochastic:
@@ -108,14 +110,8 @@ def build_reference_problem(
     basis=None,
     k_ref: Optional[int] = None,
     nonsep_k0: bool = False,
-    R0_solver: int = 12,
+    R0_solver: int = 16,
 ):
-    """
-    Generate non-inverse-crime synthetic observations on a fine reference grid k_ref >= k + 2:
-      - Uses continuous X(t) and exact t - tau (with history phi on [-tau, 0])
-      - Aggregates exact pathwise Brownian increments dW_solver = sum(dW_ref)
-      - Solver subtracts history integral on its own grid k (producing real delta_Ito,h)
-    """
     T_end = 1.0
     if basis is None:
         basis = build_local_basis(p)
@@ -134,7 +130,6 @@ def build_reference_problem(
     t_grid = RetardedSIVIEOperator.collocation_grid(k, p, T_end=T_end, basis=basis)
     t_ref = RetardedSIVIEOperator.collocation_grid(k_ref, p, T_end=T_end, basis=basis)
 
-    # Fine-mesh node indices corresponding to solver nodes t_grid
     loc_idx = np.clip(np.floor(0.5 * (basis.x_nodes + 1.0) * m_sub).astype(int), 0, m_sub - 1)
     v_idx = (np.arange(M_int)[:, None] * m_sub) + loc_idx[None, :]
     theta = (t_grid - v_idx * h_ref) / h_ref
@@ -145,29 +140,24 @@ def build_reference_problem(
     t_del = t_ref - tau
     x_del_ref = np.where(t_del < 0.0, phi_func(t_del), x_func(t_del))
 
-    # Build K0 (either asymmetric exponential or non-separable Gaussian kernel)
     if not nonsep_k0:
         a0_sol = 4.0 * np.exp(3.0 * t_grid) * np.exp(-2.0 * (t_grid - 0.5))
         b0_sol = np.exp(2.0 * (t_grid - 0.5))
         K0_solver = SeparableKernel([a0_sol], [b0_sol])
-
-        a0_ref = a0_sol
         b0_ref = np.exp(2.0 * (t_ref - 0.5))
-        g_k0 = _eval_ref_cumulative_term(a0_ref, b0_ref, x_ref, basis.w_ref, h_ref, v_idx, theta)
-        k0_bar = 4.0 * np.exp(3.0)
+        g_k0 = _eval_ref_cumulative_term(a0_sol, b0_ref, x_ref, basis.w_ref, h_ref, v_idx, theta)
+        k0_diag_min = 4.0
     else:
         k0_fn = lambda t, s: (2.0 + np.sin(2.0 * np.pi * t)) * np.exp(-2.0 * (t - s) ** 2)
         K0_solver = chebyshev_separable_kernel(k0_fn, t_grid, R=R0_solver, T_end=T_end)
-        # Reference uses R_ref = max(R0_solver + 6, 18) for zero inverse crime on kernel rank
-        R_ref = max(R0_solver + 6, 18)
+        R_ref = max(R0_solver + 6, 22)
         K0_ref_at_ref = chebyshev_separable_kernel(k0_fn, t_ref, R=R_ref, T_end=T_end)
         K0_ref_at_sol = chebyshev_separable_kernel(k0_fn, t_grid, R=R_ref, T_end=T_end)
         g_k0 = np.zeros((M_int, p), dtype=float)
         for a_s, b_r in zip(K0_ref_at_sol.a_factors, K0_ref_at_ref.b_factors):
             g_k0 += _eval_ref_cumulative_term(a_s, b_r, x_ref, basis.w_ref, h_ref, v_idx, theta)
-        k0_bar = 3.0
+        k0_diag_min = 1.0
 
-    # K1 and K2 (asymmetric)
     a1_sol = 1.2 * np.exp(-1.5 * t_grid) * np.exp(-1.0 * (t_grid - 0.5))
     b1_sol = np.exp(1.0 * (t_grid - 0.5))
     K1_solver = SeparableKernel([a1_sol], [b1_sol])
@@ -199,7 +189,7 @@ def build_reference_problem(
     c_true = project_function_to_ml_coeffs(x_func, k, p, T_end, basis)
     x_true = x_func(t_grid).ravel()
 
-    # Discretization-and-noise floor (Definition 4.7)
+    # Oracle-free discrepancy floor (using observed ||b_w_noisy||_2 / K0_diag_min)
     t_hist = np.linspace(-tau, 0.0, 200)
     phi_l2 = float(np.sqrt(np.mean(phi_func(t_hist) ** 2) * tau))
     dphi_l2 = float(np.sqrt(np.mean(dphi_func(t_hist) ** 2) * tau))
@@ -207,8 +197,8 @@ def build_reference_problem(
     L_K_hist = 1.2 * np.exp(0.5) + np.pi * amp2
     delta_ito = (k2_bar * dphi_l2 + L_K_hist * phi_l2) * np.sqrt(tau) * h
     tau_h = op.d_shift * op.h
-    rms_x_est = float(np.sqrt(np.mean(x_true ** 2)))
-    delta_tau = k2_bar * np.sqrt(abs(tau - tau_h)) * rms_x_est
+    rms_x_obs = float(np.linalg.norm(b_w_noisy)) / k0_diag_min
+    delta_tau = k2_bar * np.sqrt(abs(tau - tau_h)) * rms_x_obs
     delta_prior = float(np.sqrt(noise_std ** 2 + delta_ito ** 2 + delta_tau ** 2))
 
     return op, t_grid.ravel(), c_true, x_true, b_w_exact, b_w_noisy, delta_prior, noise_std
@@ -220,7 +210,7 @@ def build_reference_problem(
 
 def run_example_1():
     print("\n" + "=" * 78)
-    print("EXAMPLE 1: Ensemble Consistency & Pathwise Stability (L=100, N=1024)")
+    print("EXAMPLE 1: Ensemble Consistency & Pathwise Stability (N_MC=100, N=1024)")
     print("=" * 78)
     k, p, tau = 9, 4, 0.1
     basis = build_local_basis(p)
@@ -254,13 +244,13 @@ def run_example_1():
     print(f"Stopping index m*: mean={np.mean(stops):.2f}, std={np.std(stops):.2f}, range=[{min(stops)}, {max(stops)}]")
     print(f"Mean relative L2 error: {np.mean(rel_errs):.4e} (+/- {np.std(rel_errs):.4e})")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.2))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.3))
     ax1.fill_between(t_vec, ci_low, ci_high, color="salmon", alpha=0.35, label="95% Ensemble Band")
-    ax1.plot(t_vec, x_true, "k-", lw=1.6, label="Exact Signal")
-    ax1.plot(t_vec, mean_path, "r--", lw=1.3, label="Mean PLSQR Reconstruction")
+    ax1.plot(t_vec, x_true, "k-", lw=1.7, label="Exact Signal")
+    ax1.plot(t_vec, mean_path, "r--", lw=1.4, label="Mean Precond. LSQR")
     ax1.set_xlabel(r"$t$")
     ax1.set_ylabel(r"$X(t)$")
-    ax1.set_title("(a) Ensemble Path Reconstruction ($N=1024$)")
+    ax1.set_title(r"(a) Ensemble Path Reconstruction ($N=1,024$)")
     ax1.legend()
     ax1.grid(alpha=0.2)
 
@@ -268,7 +258,7 @@ def run_example_1():
     ax2.hist(stops, bins=bins, edgecolor="black", alpha=0.8)
     ax2.set_xlabel(r"Stopping Index $m^*$")
     ax2.set_ylabel("Frequency (out of 100 paths)")
-    ax2.set_title("(b) Empirical Distribution of DSC Index $m^*$")
+    ax2.set_title(r"(b) Distribution of Discrepancy Stop $m^*$")
     ax2.grid(axis="y", alpha=0.2)
     fig.tight_layout()
     fig.savefig(OUT_DIR / "Example1_Aligned_Consistency.pdf", bbox_inches="tight")
@@ -307,13 +297,13 @@ def run_example_2():
         k_tilde_list.append(kt)
         print(f"{k:>3} | {op.N:>5} | {k0:>12.2e} | {kL:>18.2e} | {k0/kL:>6.2f}x | {kt:>22.2e}")
 
-    fig, ax = plt.subplots(figsize=(7.8, 4.8))
-    ax.semilogy(k_vals, k_orig_list, "r-o", lw=2, label=r"Unpreconditioned $\kappa(\mathbf{A}_w)$")
-    ax.semilogy(k_vals, k_L_list, "b-s", lw=2, label=r"Left-Equilibrated $\kappa(\mathbf{D}_L^{-1}\mathbf{A}_w)$")
-    ax.semilogy(k_vals, k_tilde_list, "g--^", lw=1.8, label=r"Two-Sided $\kappa(\widetilde{\mathbf{A}})$ ($s=0.60$)")
+    fig, ax = plt.subplots(figsize=(7.6, 4.4))
+    ax.semilogy(k_vals, k_orig_list, "r-o", lw=2.0, markersize=6, label=r"Unpreconditioned $\kappa(\mathbf{A}_w)$")
+    ax.semilogy(k_vals, k_L_list, "b-s", lw=2.0, markersize=6, label=r"Left-only $\kappa(\mathbf{D}_L^{-1}\mathbf{A}_w)$")
+    ax.semilogy(k_vals, k_tilde_list, "g--^", lw=2.0, markersize=6, label=r"Two-sided $\kappa(\widetilde{\mathbf{A}})$ ($s=0.60$)")
     ax.set_xlabel(r"Dyadic Resolution Level $k$ ($N = 2^{k-1} p$)")
     ax.set_ylabel("Spectral Condition Number")
-    ax.set_title(r"Three-Way Conditioning on Asymmetric Kernels ($K_2 = 0.25$, $p=4$)")
+    ax.set_title(r"Conditioning on Asymmetric Kernels ($K_2 = 0.25$, $p=4$)")
     ax.set_xticks(k_vals)
     ax.legend()
     ax.grid(True, which="both", alpha=0.25)
@@ -323,12 +313,12 @@ def run_example_2():
 
 
 # ============================================================================
-# Example 3: Semi-Convergence V-Curve & DSC Verification (N = 1024)
+# Example 3: Semi-Convergence V-Curve & DP Verification (N = 1024)
 # ============================================================================
 
 def run_example_3():
     print("\n" + "=" * 78)
-    print("EXAMPLE 3: Semi-Convergence & DSC Identification (N = 1024)")
+    print("EXAMPLE 3: Semi-Convergence & DP Identification (N = 1024)")
     print("=" * 78)
     k, p, tau = 9, 4, 0.1
     rng = np.random.default_rng(101)
@@ -357,28 +347,28 @@ def run_example_3():
     ]
     m_oracle = int(np.argmin(rel_errors)) + 1
     print(f"Estimated floor delta_prior: {delta_prior:.4e}")
-    print(f"DSC stopping index m*:       {res_dsc.m_stop} (rel_err = {rel_errors[res_dsc.m_stop - 1]:.4e})")
+    print(f"DP stopping index m*:        {res_dsc.m_stop} (rel_err = {rel_errors[res_dsc.m_stop - 1]:.4e})")
     print(f"Oracle optimal m_opt:        {m_oracle} (rel_err = {rel_errors[m_oracle - 1]:.4e})")
 
     iters = np.arange(1, m_max + 1)
-    fig, ax1 = plt.subplots(figsize=(8.0, 4.8))
-    ax1.semilogy(iters, rel_errors, "r-", lw=2, label="Relative Reconstruction Error")
-    ax1.scatter(res_dsc.m_stop, rel_errors[res_dsc.m_stop - 1], c="black", s=70, zorder=5,
-                label=f"DSC Stop ($m^*={res_dsc.m_stop}$)")
+    fig, ax1 = plt.subplots(figsize=(8.0, 4.6))
+    ax1.semilogy(iters, rel_errors, "r-", lw=2.0, label="Relative Reconstruction Error")
+    ax1.scatter(res_dsc.m_stop, rel_errors[res_dsc.m_stop - 1], c="black", s=75, zorder=5,
+                label=f"DP Stop ($m^*={res_dsc.m_stop}$)")
     ax1.set_xlabel("Krylov Iteration Index $m$")
     ax1.set_ylabel("Relative $L^2$ Error", color="r")
     ax1.tick_params(axis="y", labelcolor="r")
 
     ax2 = ax1.twinx()
-    ax2.semilogy(iters, res_full.omega_history[1:], "b--", lw=1.6, label=r"Normalized Residual $\omega_m$")
-    ax2.axhline(TAU_SAFE * delta_prior, color="b", ls=":", alpha=0.7, label=r"$\tau_{\mathrm{safe}}\delta_{\mathrm{prior}}$")
-    ax2.set_ylabel(r"Normalized Residual $\omega_m$", color="b")
+    ax2.semilogy(iters, res_full.omega_history[1:], "b--", lw=1.7, label=r"Normalized Residual $\vartheta_m$")
+    ax2.axhline(TAU_SAFE * delta_prior, color="b", ls=":", lw=1.5, alpha=0.8, label=r"$\tau_{\mathrm{safe}}\delta_{\mathrm{prior}}$")
+    ax2.set_ylabel(r"Normalized Residual $\vartheta_m$", color="b")
     ax2.tick_params(axis="y", labelcolor="b")
 
     l1, lb1 = ax1.get_legend_handles_labels()
     l2, lb2 = ax2.get_legend_handles_labels()
-    ax1.legend(l1 + l2, lb1 + lb2, loc="upper right")
-    ax1.set_title("Semi-Convergence Trajectory and DSC Identification ($N=1024$)")
+    ax2.legend(l1 + l2, lb1 + lb2, loc="center right", framealpha=0.95)
+    ax1.set_title(r"Semi-Convergence Trajectory and DP Identification ($N=1,024$)")
     ax1.grid(True, which="both", alpha=0.2)
     fig.tight_layout()
     fig.savefig(OUT_DIR / "Example3_SemiConvergence.pdf", bbox_inches="tight")
@@ -386,7 +376,7 @@ def run_example_3():
 
 
 # ============================================================================
-# Example 4: Large-Scale Scalability up to N = 262,144 (Clean Timing!)
+# Example 4: Large-Scale Scalability up to N = 262,144
 # ============================================================================
 
 def run_example_4():
@@ -400,16 +390,16 @@ def run_example_4():
     dphi_func = lambda t: 2.0 * np.pi * np.cos(2.0 * np.pi * t)
 
     k_list = [12, 14, 15, 16, 17]
-    print(f"{'k':>3} | {'N':>8} | {'m*':>4} | {'Err PLSQR':>11} | {'Err RawDSC':>11} | {'Err Raw300':>11} | {'Time(s)':>8} | {'MB':>6}")
-    print("-" * 82)
+    print(f"{'k':>3} | {'N':>8} | {'m*':>4} | {'Two-Sided':>11} | {'Right-Only':>11} | {'Unprec(DP)':>11} | {'Unprec(300)':>11} | {'Time(s)':>8} | {'MB':>6}")
+    print("-" * 98)
 
     for k in k_list:
         rng = np.random.default_rng(42)
         op, _, _, x_true, _, b_w_noisy, delta_prior, noise_std = build_reference_problem(
             k, p, tau, x_func, phi_func, dphi_func, rng, amp2=0.01, rel_noise=5e-4, basis=basis, k_ref=19
         )
+        nx = float(np.linalg.norm(x_true))
 
-        # Pass 1: Pure wall-clock timing WITHOUT tracemalloc overhead
         t0 = time.perf_counter()
         hdp = build_two_sided_hdp(op, s=S_BASE)
         A_tilde = make_two_sided_operator(op, hdp)
@@ -419,7 +409,6 @@ def run_example_4():
         )
         elapsed = time.perf_counter() - t0
 
-        # Pass 2: Peak RAM measurement
         tracemalloc.start()
         hdp_m = build_two_sided_hdp(op, s=S_BASE)
         A_tilde_m = make_two_sided_operator(op, hdp_m)
@@ -430,21 +419,28 @@ def run_example_4():
         _, peak_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
-        err_plsqr = np.linalg.norm(op.eval_basis_at_nodes(res.c_sol).ravel() - x_true) / np.linalg.norm(x_true)
+        err_plsqr = float(np.linalg.norm(op.eval_basis_at_nodes(res.c_sol).ravel() - x_true)) / nx
+
+        d_s = build_sobolev_weights(k, p, s=S_BASE)
+        res_ro = solve_plsqr_dsc(
+            make_right_only_operator(op, d_s), b_w_noisy, d_s, delta_prior,
+            tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150
+        )
+        err_ro = float(np.linalg.norm(op.eval_basis_at_nodes(res_ro.c_sol).ravel() - x_true)) / nx
 
         res_raw_dsc = solve_plsqr_dsc(
-            op, b_w_noisy, np.ones(op.N), noise_std, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150
+            op, b_w_noisy, np.ones(op.N), delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150
         )
-        err_raw_dsc = np.linalg.norm(op.eval_basis_at_nodes(res_raw_dsc.c_sol).ravel() - x_true) / np.linalg.norm(x_true)
+        err_raw_dsc = float(np.linalg.norm(op.eval_basis_at_nodes(res_raw_dsc.c_sol).ravel() - x_true)) / nx
 
         res_raw300 = solve_plsqr_dsc(
             op, b_w_noisy, np.ones(op.N), noise_std, use_dsc=False, m_max=300
         )
-        err_raw300 = np.linalg.norm(op.eval_basis_at_nodes(res_raw300.c_sol).ravel() - x_true) / np.linalg.norm(x_true)
+        err_raw300 = float(np.linalg.norm(op.eval_basis_at_nodes(res_raw300.c_sol).ravel() - x_true)) / nx
 
         print(
-            f"{k:>3} | {op.N:>8} | {res.m_stop:>4} | {err_plsqr:>11.4e} | {err_raw_dsc:>11.4e} | "
-            f"{err_raw300:>11.4e} | {elapsed:>8.4f} | {peak_bytes / (1024**2):>6.2f}"
+            f"{k:>3} | {op.N:>8} | {res.m_stop:>4} | {err_plsqr:>11.4e} | {err_ro:>11.4e} | "
+            f"{err_raw_dsc:>11.4e} | {err_raw300:>11.4e} | {elapsed:>8.4f} | {peak_bytes / (1024**2):>6.2f}"
         )
 
 
@@ -480,7 +476,7 @@ def run_example_5():
     x_rec = op.eval_basis_at_nodes(res.c_sol).ravel()
 
     res_raw_dsc = solve_plsqr_dsc(
-        op, b_w_noisy, np.ones(op.N), noise_std, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200
+        op, b_w_noisy, np.ones(op.N), delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200
     )
     x_raw_dsc = op.eval_basis_at_nodes(res_raw_dsc.c_sol).ravel()
 
@@ -492,9 +488,9 @@ def run_example_5():
     rms_plsqr = float(np.sqrt(np.mean((x_rec - x_true) ** 2)))
     rms_raw_dsc = float(np.sqrt(np.mean((x_raw_dsc - x_true) ** 2)))
     rms_raw300 = float(np.sqrt(np.mean((x_raw300 - x_true) ** 2)))
-    print(f"PLSQR (Two-Sided HDP+DSC) m*={res.m_stop}: RMS = {rms_plsqr:.4e}")
-    print(f"Raw LSQR (DSC)            m*={res_raw_dsc.m_stop}: RMS = {rms_raw_dsc:.4e}")
-    print(f"Raw LSQR(300):                      RMS = {rms_raw300:.4e} (Gain vs Raw300: {rms_raw300 / rms_plsqr:.2f}x)")
+    print(f"Two-Sided HDP (DP) m*={res.m_stop}: RMS = {rms_plsqr:.4e}")
+    print(f"Unprecond.    (DP) m*={res_raw_dsc.m_stop}: RMS = {rms_raw_dsc:.4e}")
+    print(f"Unprecond. (m=300):          RMS = {rms_raw300:.4e} (Gain vs m=300: {rms_raw300 / rms_plsqr:.2f}x)")
 
     t_uni = np.linspace(0.0, 1.0, op.N, endpoint=False)
     x_true_uni = x_func(t_uni)
@@ -519,15 +515,15 @@ def run_example_5():
 
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10.5, 7.2))
     zoom = (t_vec >= 0.4) & (t_vec <= 0.6)
-    ax1.plot(t_vec[zoom], x_true[zoom], "k--", lw=1.6, label="True Multi-Frequency Signal")
-    ax1.plot(t_vec[zoom], x_rec[zoom], "r-", lw=1.1, label=f"PLSQR--ML-SKCW ($m^*={res.m_stop}$)")
+    ax1.plot(t_vec[zoom], x_true[zoom], "k--", lw=1.7, label="True Multi-Frequency Signal")
+    ax1.plot(t_vec[zoom], x_rec[zoom], "r-", lw=1.2, label=f"Two-Sided HDP-LSQR ($m^*={res.m_stop}$)")
     ax1.set_title(r"(a) Trajectory Reconstruction Zoom ($t \in [0.4, 0.6]$, $N=131,072$)")
     ax1.set_ylabel(r"$X(t)$")
     ax1.legend()
     ax1.grid(alpha=0.2)
 
-    ax2.plot(t_vec, x_raw300 - x_true, color="silver", lw=0.5, label=f"Unpreconditioned LSQR(300) (RMS={rms_raw300:.3f})")
-    ax2.plot(t_vec, x_rec - x_true, color="red", lw=0.9, label=f"PLSQR--ML-SKCW (RMS={rms_plsqr:.4f})")
+    ax2.plot(t_vec, x_raw300 - x_true, color="silver", lw=0.6, label=f"Unpreconditioned LSQR ($m=300$, RMS={rms_raw300:.3f})")
+    ax2.plot(t_vec, x_rec - x_true, color="red", lw=1.0, label=f"Two-Sided HDP-LSQR (RMS={rms_plsqr:.4f})")
     ax2.set_title("(b) Pointwise Reconstruction Error Field")
     ax2.set_xlabel(r"$t$")
     ax2.set_ylabel(r"$e(t) = X_{\mathrm{num}}(t) - X_{\mathrm{true}}(t)$")
@@ -539,25 +535,20 @@ def run_example_5():
 
 
 # ============================================================================
-# Example 6: Strong Ito Threshold (s > 1/2) on Jump + 220 Hz Localized Burst
-#            + Left-Only + Tridiagonal H^1 (s=1) Comparison
+# Example 6: Strong Ito Threshold (s > 1/2) on Jump + Sharp Spike
+#            Includes Right-Only (s=0.55) Ablation!
 # ============================================================================
 
 def multiscale_nonsmooth_target(t: np.ndarray) -> np.ndarray:
-    """
-    Multi-scale non-smooth signal combining:
-      - Smooth background wave
-      - Step discontinuity on [0.25, 0.65]
-      - Sharp localized Gaussian spike at t = 0.80 (sigma = 0.003, under-resolved on coarse N <= 512)
-    """
     bg = 0.8 * np.sin(2.0 * np.pi * t)
     jump = 0.6 * ((t >= 0.25) & (t <= 0.65)).astype(float)
     pulse = 3.0 * np.exp(-0.5 * ((t - 0.80) / 0.003) ** 2)
     return bg + jump + pulse
 
+
 def run_example_6():
     print("\n" + "=" * 78)
-    print("EXAMPLE 6: Strong Ito (amp2=0.25) on Jump + Sharp Spike (k=8..16)")
+    print("EXAMPLE 6: Strong Ito (amp2=0.25) on Jump + Sharp Spike (k=7..16)")
     print("=" * 78)
     p, tau, amp2 = 4, 0.1, 0.25
     basis = build_local_basis(p)
@@ -566,31 +557,29 @@ def run_example_6():
     k_list = [7, 8, 10, 12, 14, 16]
     s_test = [0.00, 0.20, 0.55]
     results = {s: [] for s in s_test}
-    left_only_errs, h1_errs = [], []
-    t_plot, x_true_plot, x_rec20_plot, x_rec65_plot, x_h1_plot = None, None, None, None, None
+    left_only_errs, right_only_errs, h1_errs = [], [], []
+    t_plot, x_true_plot, x_rec20_plot, x_rec55_plot, x_ro55_plot, x_h1_plot = None, None, None, None, None, None
 
     print(
-        f"{'k':>2} | {'N':>7} | {'s=0.00 (Raw)':>15} | {'Left-Only (s=0)':>15} | "
-        f"{'s=0.20 (<1/2)':>15} | {'H^1 (s=1)':>15} | {'s=0.55 (>1/2)':>15}"
+        f"{'k':>2} | {'N':>7} | {'None (s=0)':>15} | {'Left-Only':>15} | "
+        f"{'TwoSide(0.20)':>15} | {'H^1 (s=1)':>15} | {'Right-Only(0.55)':>16} | {'TwoSide(0.55)':>15}"
     )
-    print("-" * 108)
+    print("-" * 124)
 
     for k in k_list:
         rng = np.random.default_rng(42)
-        op, t_vec, _, x_true, _, b_w_noisy, delta_prior, noise_std = build_reference_problem(
+        op, t_vec, _, x_true, _, b_w_noisy, delta_prior, _ = build_reference_problem(
             k, p, tau, multiscale_nonsmooth_target, z_func, z_func, rng,
             amp2=amp2, rel_noise=5e-4, basis=basis, k_ref=18
         )
         norm_x = float(np.linalg.norm(x_true))
 
-        # 1. Raw (s=0, no D_L)
         r_raw = solve_plsqr_dsc(
             op, b_w_noisy, np.ones(op.N), delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200
         )
         e_raw = float(np.linalg.norm(op.eval_basis_at_nodes(r_raw.c_sol).ravel() - x_true)) / norm_x
         results[0.00].append(e_raw)
 
-        # 2. Left-Only (D_L^{-1}, s=0)
         h_left = build_two_sided_hdp(op, s=0.0)
         A_left = make_two_sided_operator(op, h_left)
         r_left = solve_plsqr_dsc(
@@ -600,7 +589,6 @@ def run_example_6():
         e_left = float(np.linalg.norm(op.eval_basis_at_nodes(r_left.c_sol).ravel() - x_true)) / norm_x
         left_only_errs.append(e_left)
 
-        # 3. Two-Sided s=0.20 (< 1/2)
         h_20 = build_two_sided_hdp(op, s=0.20)
         A_20 = make_two_sided_operator(op, h_20)
         r_20 = solve_plsqr_dsc(
@@ -611,8 +599,7 @@ def run_example_6():
         e_20 = float(np.linalg.norm(x_20 - x_true)) / norm_x
         results[0.20].append(e_20)
 
-        # 4. Continuous Tridiagonal H^1 (s=1) competitor
-        h1_prec = build_h1_preconditioner(op, t_vec.reshape(op.M_int, p), h_left.w_left, alpha=0.1)
+        h1_prec = build_h1_preconditioner(op, t_vec.reshape(op.M_int, p), h_left.w_left, alpha=0.10)
         A_h1 = make_h1_operator(h1_prec)
         r_h1 = solve_plsqr_dsc(
             A_h1, h_left.w_left * b_w_noisy, np.ones(op.N), delta_prior,
@@ -622,49 +609,60 @@ def run_example_6():
         e_h1 = float(np.linalg.norm(x_h1 - x_true)) / norm_x
         h1_errs.append(e_h1)
 
-        # 5. Two-Sided s=0.65 (> 1/2)
-        h_65 = build_two_sided_hdp(op, s=0.55)
-        A_65 = make_two_sided_operator(op, h_65)
-        r_65 = solve_plsqr_dsc(
-            A_65, h_65.w_left * b_w_noisy, h_65.d_s_inv, delta_prior,
+        d_s55 = build_sobolev_weights(k, p, s=0.55)
+        r_ro55 = solve_plsqr_dsc(
+            make_right_only_operator(op, d_s55), b_w_noisy, d_s55, delta_prior,
             tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200
         )
-        x_65 = op.eval_basis_at_nodes(r_65.c_sol).ravel()
-        e_65 = float(np.linalg.norm(x_65 - x_true)) / norm_x
-        results[0.55].append(e_65)
+        x_ro55 = op.eval_basis_at_nodes(r_ro55.c_sol).ravel()
+        e_ro55 = float(np.linalg.norm(x_ro55 - x_true)) / norm_x
+        right_only_errs.append(e_ro55)
+
+        h_55 = build_two_sided_hdp(op, s=0.55)
+        A_55 = make_two_sided_operator(op, h_55)
+        r_55 = solve_plsqr_dsc(
+            A_55, h_55.w_left * b_w_noisy, h_55.d_s_inv, delta_prior,
+            tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200
+        )
+        x_55 = op.eval_basis_at_nodes(r_55.c_sol).ravel()
+        e_55 = float(np.linalg.norm(x_55 - x_true)) / norm_x
+        results[0.55].append(e_55)
 
         print(
             f"{k:>2} | {op.N:>7} | {e_raw:>9.3e}({r_raw.m_stop:3d}) | "
             f"{e_left:>9.3e}({r_left.m_stop:3d}) | {e_20:>9.3e}({r_20.m_stop:3d}) | "
-            f"{e_h1:>9.3e}({r_h1.m_stop:3d}) | {e_65:>9.3e}({r_65.m_stop:3d})"
+            f"{e_h1:>9.3e}({r_h1.m_stop:3d}) | {e_ro55:>10.3e}({r_ro55.m_stop:3d}) | {e_55:>9.3e}({r_55.m_stop:3d})"
         )
 
         if k == 16:
             t_plot, x_true_plot = t_vec, x_true
-            x_rec20_plot, x_rec65_plot, x_h1_plot = x_20, x_65, x_h1
+            x_rec20_plot, x_rec55_plot, x_ro55_plot, x_h1_plot = x_20, x_55, x_ro55, x_h1
 
     N_vals = [(1 << (k - 1)) * p for k in k_list]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.0, 4.6))
-    ax1.loglog(N_vals, results[0.00], "k--^", lw=1.8, label=r"$s = 0.00$ (Raw+DSC)")
-    ax1.loglog(N_vals, left_only_errs, "m:d", lw=1.8, label=r"Left-Only HDP ($s = 0$)")
-    ax1.loglog(N_vals, results[0.20], "r-o", lw=1.8, label=r"$s = 0.20$ ($s < 1/2$, blow-up)")
-    ax1.loglog(N_vals, h1_errs, "g-.v", lw=1.8, label=r"Tridiagonal $H^1$ ($s=1$)")
-    ax1.loglog(N_vals, results[0.55], "b-s", lw=2.3, label=r"Two-Sided HDP ($s = 0.55 > 1/2$)")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.8))
+    ax1.loglog(N_vals, results[0.00], "k--^", lw=1.8, markersize=5.5, label=r"None ($s = 0$)")
+    ax1.loglog(N_vals, left_only_errs, "m:d", lw=1.8, markersize=5.5, label=r"Left-only ($s = 0$)")
+    ax1.loglog(N_vals, results[0.20], "r-o", lw=1.8, markersize=5.5, label=r"Two-sided ($s = 0.20 < 1/2$)")
+    ax1.loglog(N_vals, h1_errs, "g-.v", lw=1.8, markersize=5.5, label=r"Tridiagonal $H^1$ ($s=1$)")
+    ax1.loglog(N_vals, results[0.55], "b-s", lw=2.1, markersize=5.5, label=r"Two-sided ($s = 0.55 > 1/2$)")
+    ax1.loglog(N_vals, right_only_errs, "c-*", lw=2.1, markersize=7.0, label=r"Right-only ($s = 0.55 > 1/2$)")
     ax1.set_xlabel("System Dimension $N$")
     ax1.set_ylabel(r"Relative $L^2$ Error")
     ax1.set_title(r"(a) Multi-Scale Error vs. $N$ ($K_2 = 0.25$)")
-    ax1.legend(fontsize=8)
+    ax1.legend(loc="upper left", fontsize=8.4, ncol=2)
     ax1.grid(True, which="both", alpha=0.25)
-
+    ax1.set_ylim(4.5e-2, 1.65)
+    
     zoom = (t_plot >= 0.22) & (t_plot <= 0.83)
-    ax2.plot(t_plot[zoom], x_true_plot[zoom], "k-", lw=1.6, label="Exact Jump + Spike")
-    ax2.plot(t_plot[zoom], x_h1_plot[zoom], "g-.", lw=1.2, label=r"Tridiagonal $H^1$ ($s=1$)")
-    ax2.plot(t_plot[zoom], x_rec20_plot[zoom], "r-", alpha=0.45, lw=0.7, label=r"$s = 0.20$ (stochastic noise)")
-    ax2.plot(t_plot[zoom], x_rec65_plot[zoom], "b--", lw=1.4, label=r"$s = 0.55$ (stabilized)")
+    ax2.plot(t_plot[zoom], x_true_plot[zoom], "k-", lw=1.7, label="Exact Jump + Spike")
+    ax2.plot(t_plot[zoom], x_h1_plot[zoom], "g-.", lw=1.3, label=r"Tridiagonal $H^1$ ($s=1$)")
+    ax2.plot(t_plot[zoom], x_rec20_plot[zoom], "r-", alpha=0.45, lw=0.7, label=r"Two-sided ($s = 0.20$)")
+    ax2.plot(t_plot[zoom], x_rec55_plot[zoom], "b--", lw=1.5, label=r"Two-sided ($s = 0.55$)")
+    ax2.plot(t_plot[zoom], x_ro55_plot[zoom], "c:", lw=1.6, label=r"Right-only ($s = 0.55$)")
     ax2.set_xlabel(r"$t$")
     ax2.set_ylabel(r"$X(t)$")
     ax2.set_title(r"(b) Jump + Spike at $N=131,072$ ($t \in [0.22, 0.83]$)")
-    ax2.legend(fontsize=8)
+    ax2.legend(fontsize=8.6)
     ax2.grid(alpha=0.25)
 
     fig.tight_layout()
@@ -686,14 +684,14 @@ def run_example_7_nonseparable():
     phi_func = lambda t: 0.4 * np.cos(14.0 * np.pi * t)
     dphi_func = lambda t: -5.6 * np.pi * np.sin(14.0 * np.pi * t)
 
-    print(f"{'k':>3} | {'N':>7} | {'m*':>4} | {'Err PLSQR':>11} | {'Err Raw+DSC':>11} | {'Time(s)':>8}")
-    print("-" * 62)
+    print(f"{'k':>3} | {'N':>7} | {'Two-Sided (m*)':>18} | {'Right-Only (m*)':>18} | {'Unprec+DP (m*)':>18} | {'Time_2S(s)':>10}")
+    print("-" * 88)
     for k in [10, 12, 14, 16]:
         rng = np.random.default_rng(77)
         op, _, _, x_true, _, b_w_noisy, delta_prior, _ = build_reference_problem(
             k, p, tau, x_func, phi_func, dphi_func, rng,
             amp2=0.10, rel_noise=5e-4, basis=basis, k_ref=max(k + 2, 16),
-            nonsep_k0=True, R0_solver=12
+            nonsep_k0=True, R0_solver=16
         )
         nx = float(np.linalg.norm(x_true))
         t0 = time.perf_counter()
@@ -706,21 +704,31 @@ def run_example_7_nonseparable():
         elapsed = time.perf_counter() - t0
         err_p = float(np.linalg.norm(op.eval_basis_at_nodes(res.c_sol).ravel() - x_true)) / nx
 
+        d_s = build_sobolev_weights(k, p, s=0.60)
+        res_ro = solve_plsqr_dsc(
+            make_right_only_operator(op, d_s), b_w_noisy, d_s, delta_prior,
+            tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150
+        )
+        err_ro = float(np.linalg.norm(op.eval_basis_at_nodes(res_ro.c_sol).ravel() - x_true)) / nx
+
         res_raw = solve_plsqr_dsc(
             op, b_w_noisy, np.ones(op.N), delta_prior,
             tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150
         )
         err_r = float(np.linalg.norm(op.eval_basis_at_nodes(res_raw.c_sol).ravel() - x_true)) / nx
-        print(f"{k:>3} | {op.N:>7} | {res.m_stop:>4} | {err_p:>11.4e} | {err_r:>11.4e} | {elapsed:>8.4f}")
+        print(
+            f"{k:>3} | {op.N:>7} | {err_p:>11.4e} ({res.m_stop:2d}) | "
+            f"{err_ro:>11.4e} ({res_ro.m_stop:2d}) | {err_r:>11.4e} ({res_raw.m_stop:2d}) | {elapsed:>10.4f}"
+        )
 
 
 # ============================================================================
-# Section 5 & 7.8: Genuine Tripartite Decomposition, Baselines & Sensitivity
+# Section 5 & 7.10: Tripartite Decomposition, Baselines & Sensitivity
 # ============================================================================
 
 def run_tripartite_baselines_sensitivity():
     print("\n" + "=" * 78)
-    print("SECTION 5 & 7.8: Genuine Tripartite Decomposition, Baselines & 5-Seed Sensitivity")
+    print("SECTION 5 & 7.10: Tripartite Decomposition, Baselines & 5-Seed Sensitivity")
     print("=" * 78)
     k, p, tau = 14, 4, 0.1
     basis = build_local_basis(p)
@@ -736,7 +744,6 @@ def run_tripartite_baselines_sensitivity():
     hdp = build_two_sided_hdp(op, s=S_BASE)
     A_tilde = make_two_sided_operator(op, hdp)
 
-    # --- Tripartite Error Decomposition around Pi_N X (Theorem 5.3) ---
     x_proj = op.eval_basis_at_nodes(c_proj).ravel()
     b_proj_L = hdp.w_left * op.matvec(c_proj)
     res_dsc = solve_plsqr_dsc(
@@ -759,25 +766,25 @@ def run_tripartite_baselines_sensitivity():
     print(f"Discrepancy ||delta_disc||_2={disc_norm:.4e}, noise_std={noise_std:.4e}, delta_prior={delta_prior:.4e}")
     print(f"Tripartite (m*={m_star}): E_proj={E_proj:.4e}, E_R={E_R:.4e}, E_S={E_S:.4e}, Bound={E_proj+E_R+E_S:.4e}, Total={E_total:.4e}")
 
-    # --- Panel A Baselines (amp2=0.01, N=32,768) ---
     rows_base = []
 
     def flag_str(istop: int) -> str:
-        return {1: "tol(Ax=b)", 2: "tol(A^Tr)", 3: "conlim", 7: "max_iter"}.get(istop, f"flag({istop})")
+        return {1: "res. tol.", 2: "grad. tol.", 3: "conlim", 7: "max. iter."}.get(istop, f"flag({istop})")
 
+    # --- Panel A (amp2=0.01, N=32,768) ---
     t0 = time.perf_counter()
     res_prop = solve_plsqr_dsc(
         A_tilde, hdp.w_left * b_w_noisy, hdp.d_s_inv, delta_prior,
         tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150
     )
     t_prop = time.perf_counter() - t0
-    rows_base.append(["Panel A: PLSQR--ML-SKCW (s=0.20, DSC)", res_prop.m_stop, "DSC", f"{E_total:.6e}", f"{t_prop:.4f}"])
+    rows_base.append(["Panel A: LSQR | Two-sided (s=0.20)", res_prop.m_stop, "DP", f"{E_total:.6e}", f"{t_prop:.4f}"])
 
     t0 = time.perf_counter()
     res_cgls = solve_plsqr_dsc(op, b_w_noisy, np.ones(op.N), delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150)
     t_cgls = time.perf_counter() - t0
     e_cgls = float(np.linalg.norm(op.eval_basis_at_nodes(res_cgls.c_sol).ravel() - x_true)) / norm_x
-    rows_base.append(["Panel A: Unprecond. LSQR/CGLS + DSC", res_cgls.m_stop, "DSC", f"{e_cgls:.6e}", f"{t_cgls:.4f}"])
+    rows_base.append(["Panel A: LSQR | None", res_cgls.m_stop, "DP", f"{e_cgls:.6e}", f"{t_cgls:.4f}"])
 
     h_left_m = build_two_sided_hdp(op, s=0.0)
     A_left_m = make_two_sided_operator(op, h_left_m)
@@ -788,36 +795,44 @@ def run_tripartite_baselines_sensitivity():
     )
     t_ld = time.perf_counter() - t0
     e_ld = float(np.linalg.norm(op.eval_basis_at_nodes(res_ld.c_sol).ravel() - x_true)) / norm_x
-    rows_base.append(["Panel A: Left-Only HDP + DSC (s=0)", res_ld.m_stop, "DSC", f"{e_ld:.6e}", f"{t_ld:.4f}"])
+    rows_base.append(["Panel A: LSQR | Left-only (s=0)", res_ld.m_stop, "DP", f"{e_ld:.6e}", f"{t_ld:.4f}"])
+
+    d_s_m = build_sobolev_weights(k, p, s=S_BASE)
+    A_ro_m = make_right_only_operator(op, d_s_m)
+    t0 = time.perf_counter()
+    res_ro_m = solve_plsqr_dsc(A_ro_m, b_w_noisy, d_s_m, delta_prior, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=150)
+    t_ro_m = time.perf_counter() - t0
+    e_ro_m = float(np.linalg.norm(op.eval_basis_at_nodes(res_ro_m.c_sol).ravel() - x_true)) / norm_x
+    rows_base.append(["Panel A: LSQR | Right-only (s=0.20)", res_ro_m.m_stop, "DP", f"{e_ro_m:.6e}", f"{t_ro_m:.4f}"])
 
     t0 = time.perf_counter()
     c_lt, istop, itn, *_ = spla.lsqr(A_left_m, h_left_m.w_left * b_w_noisy, damp=1e-2, iter_lim=300, atol=1e-10, btol=1e-10)
     t_lt = time.perf_counter() - t0
     e_lt = float(np.linalg.norm(op.eval_basis_at_nodes(c_lt).ravel() - x_true)) / norm_x
-    rows_base.append(["Panel A: Left-Only HDP + Tikhonov (lam=1e-2)", itn, flag_str(istop), f"{e_lt:.6e}", f"{t_lt:.4f}"])
+    rows_base.append(["Panel A: Tikhonov-LSQR | Left-only (lam=1e-2)", itn, flag_str(istop), f"{e_lt:.6e}", f"{t_lt:.4f}"])
 
     for mode_gk in ["dp", "gcv"]:
         t0 = time.perf_counter()
         r_gk = solve_hybrid_gk(A_tilde, hdp.w_left * b_w_noisy, hdp.d_s_inv, mode=mode_gk, delta_prior=delta_prior, tau_safe=TAU_SAFE, m_max=60)
         t_gk = time.perf_counter() - t0
         e_gk = float(np.linalg.norm(op.eval_basis_at_nodes(r_gk.c_sol).ravel() - x_true)) / norm_x
-        rows_base.append([f"Panel A: HDP + Hybrid GK ({mode_gk.upper()})", r_gk.m_stop, mode_gk.upper(), f"{e_gk:.6e}", f"{t_gk:.4f}"])
+        rows_base.append([f"Panel A: Hybrid GK | Two-sided ({mode_gk.upper()})", r_gk.m_stop, f"{mode_gk.upper()} (auto)", f"{e_gk:.6e}", f"{t_gk:.4f}"])
 
     for lam, budget in [(1e-2, 300), (1e-2, m_star)]:
         t0 = time.perf_counter()
         c_tik, istop, itn, *_ = spla.lsqr(op, b_w_noisy, damp=lam, iter_lim=budget, atol=1e-10, btol=1e-10)
         el = time.perf_counter() - t0
         err = float(np.linalg.norm(op.eval_basis_at_nodes(c_tik).ravel() - x_true)) / norm_x
-        rows_base.append([f"Panel A: Tikhonov-LSQR (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
+        rows_base.append([f"Panel A: Tikhonov-LSQR | None (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
 
     for lam, budget in [(5e-3, 300), (5e-3, m_star), (1e-2, 300)]:
         t0 = time.perf_counter()
         y_tik, istop, itn, *_ = spla.lsqr(A_tilde, hdp.w_left * b_w_noisy, damp=lam, iter_lim=budget, atol=1e-10, btol=1e-10)
         el = time.perf_counter() - t0
         err = float(np.linalg.norm(op.eval_basis_at_nodes(hdp.d_s_inv * y_tik).ravel() - x_true)) / norm_x
-        rows_base.append([f"Panel A: HDP-Tikhonov-LSQR (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
+        rows_base.append([f"Panel A: Tikhonov-LSQR | Two-sided (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
 
-    # --- Panel B Baselines (amp2=0.25, s=0.65, N=32,768, jump+220Hz burst) ---
+    # --- Panel B (amp2=0.25, s=0.55, N=32,768, jump+spike) ---
     rng_st = np.random.default_rng(42)
     z_f = lambda t: np.zeros_like(t)
     op_st, tv_st, _, x_st, _, bn_st, dp_st, _ = build_reference_problem(
@@ -833,7 +848,15 @@ def run_tripartite_baselines_sensitivity():
     )
     t_st = time.perf_counter() - t0
     e_st = float(np.linalg.norm(op_st.eval_basis_at_nodes(res_st.c_sol).ravel() - x_st)) / nx_st
-    rows_base.append(["Panel B: PLSQR--ML-SKCW (s=0.55, DSC)", res_st.m_stop, "DSC", f"{e_st:.6e}", f"{t_st:.4f}"])
+    rows_base.append(["Panel B: LSQR | Two-sided (s=0.55)", res_st.m_stop, "DP", f"{e_st:.6e}", f"{t_st:.4f}"])
+
+    d_s_st = build_sobolev_weights(k, p, s=0.55)
+    A_ro_st = make_right_only_operator(op_st, d_s_st)
+    t0 = time.perf_counter()
+    r_ro_st = solve_plsqr_dsc(A_ro_st, bn_st, d_s_st, dp_st, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200)
+    t_ro_st = time.perf_counter() - t0
+    e_ro_st = float(np.linalg.norm(op_st.eval_basis_at_nodes(r_ro_st.c_sol).ravel() - x_st)) / nx_st
+    rows_base.append(["Panel B: LSQR | Right-only (s=0.55)", r_ro_st.m_stop, "DP", f"{e_ro_st:.6e}", f"{t_ro_st:.4f}"])
 
     h_left_st = build_two_sided_hdp(op_st, s=0.0)
     A_left_st = make_two_sided_operator(op_st, h_left_st)
@@ -841,13 +864,13 @@ def run_tripartite_baselines_sensitivity():
     r_ls_dsc = solve_plsqr_dsc(A_left_st, h_left_st.w_left * bn_st, h_left_st.d_s_inv, dp_st, tau_safe=TAU_SAFE, eps_s=EPS_S, m_max=200)
     t_ls_dsc = time.perf_counter() - t0
     e_ls_dsc = float(np.linalg.norm(op_st.eval_basis_at_nodes(r_ls_dsc.c_sol).ravel() - x_st)) / nx_st
-    rows_base.append(["Panel B: Left-Only HDP + DSC (s=0)", r_ls_dsc.m_stop, "DSC", f"{e_ls_dsc:.6e}", f"{t_ls_dsc:.4f}"])
+    rows_base.append(["Panel B: LSQR | Left-only (s=0)", r_ls_dsc.m_stop, "DP", f"{e_ls_dsc:.6e}", f"{t_ls_dsc:.4f}"])
 
     t0 = time.perf_counter()
     c_ls_tik, istop, itn, *_ = spla.lsqr(A_left_st, h_left_st.w_left * bn_st, damp=5e-3, iter_lim=300, atol=1e-10, btol=1e-10)
     t_ls_tik = time.perf_counter() - t0
     e_ls_tik = float(np.linalg.norm(op_st.eval_basis_at_nodes(c_ls_tik).ravel() - x_st)) / nx_st
-    rows_base.append(["Panel B: Left-Only HDP + Tikhonov (lam=5e-3)", itn, flag_str(istop), f"{e_ls_tik:.6e}", f"{t_ls_tik:.4f}"])
+    rows_base.append(["Panel B: Tikhonov-LSQR | Left-only (lam=5e-3)", itn, flag_str(istop), f"{e_ls_tik:.6e}", f"{t_ls_tik:.4f}"])
 
     h1_st = build_h1_preconditioner(op_st, tv_st.reshape(op_st.M_int, p), h_left_st.w_left, alpha=0.10)
     A_h1_st = make_h1_operator(h1_st)
@@ -858,82 +881,92 @@ def run_tripartite_baselines_sensitivity():
     )
     t_h1_st = time.perf_counter() - t0
     e_h1_st = float(np.linalg.norm(op_st.eval_basis_at_nodes(r_h1_st.c_sol).ravel() - x_st)) / nx_st
-    rows_base.append(["Panel B: Tridiagonal H^1 (s=1, alpha=0.10) + DSC", r_h1_st.m_stop, "DSC", f"{e_h1_st:.6e}", f"{t_h1_st:.4f}"])
+    rows_base.append(["Panel B: LSQR | Tridiag. H^1 (s=1)", r_h1_st.m_stop, "DP", f"{e_h1_st:.6e}", f"{t_h1_st:.4f}"])
 
     for mode_gk in ["dp", "gcv"]:
         t0 = time.perf_counter()
         r_gk_st = solve_hybrid_gk(A_st, hdp_st.w_left * bn_st, hdp_st.d_s_inv, mode=mode_gk, delta_prior=dp_st, tau_safe=TAU_SAFE, m_max=80)
         t_gk_st = time.perf_counter() - t0
         e_gk_st = float(np.linalg.norm(op_st.eval_basis_at_nodes(r_gk_st.c_sol).ravel() - x_st)) / nx_st
-        rows_base.append([f"Panel B: HDP + Hybrid GK ({mode_gk.upper()})", r_gk_st.m_stop, mode_gk.upper(), f"{e_gk_st:.6e}", f"{t_gk_st:.4f}"])
+        rows_base.append([f"Panel B: Hybrid GK | Two-sided ({mode_gk.upper()})", r_gk_st.m_stop, f"{mode_gk.upper()} (auto)", f"{e_gk_st:.6e}", f"{t_gk_st:.4f}"])
 
-    # Unpreconditioned Hybrid GK (to prove HDP s>1/2 is also essential for HGK!)
     t0 = time.perf_counter()
     r_gk_raw = solve_hybrid_gk(op_st, bn_st, np.ones(op_st.N), mode="gcv", m_max=80)
     t_gk_raw = time.perf_counter() - t0
     e_gk_raw = float(np.linalg.norm(op_st.eval_basis_at_nodes(r_gk_raw.c_sol).ravel() - x_st)) / nx_st
-    rows_base.append(["Panel B: Unprecond. Hybrid GK (GCV)", r_gk_raw.m_stop, "GCV", f"{e_gk_raw:.6e}", f"{t_gk_raw:.4f}"])
+    rows_base.append(["Panel B: Hybrid GK | None (GCV)", r_gk_raw.m_stop, "GCV (auto)", f"{e_gk_raw:.6e}", f"{t_gk_raw:.4f}"])
 
     for lam, budget in [(1e-2, 300)]:
         t0 = time.perf_counter()
         c_t, istop, itn, *_ = spla.lsqr(op_st, bn_st, damp=lam, iter_lim=budget, atol=1e-10, btol=1e-10)
         el = time.perf_counter() - t0
         err = float(np.linalg.norm(op_st.eval_basis_at_nodes(c_t).ravel() - x_st)) / nx_st
-        rows_base.append([f"Panel B: Tikhonov-LSQR (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
+        rows_base.append([f"Panel B: Tikhonov-LSQR | None (lam={lam:.0e})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
 
     for lam, budget in [(5e-3, 300), (5e-3, res_st.m_stop)]:
         t0 = time.perf_counter()
         y_t, istop, itn, *_ = spla.lsqr(A_st, hdp_st.w_left * bn_st, damp=lam, iter_lim=budget, atol=1e-10, btol=1e-10)
         el = time.perf_counter() - t0
         err = float(np.linalg.norm(op_st.eval_basis_at_nodes(hdp_st.d_s_inv * y_t).ravel() - x_st)) / nx_st
-        rows_base.append([f"Panel B: HDP-Tikhonov-LSQR (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
+        rows_base.append([f"Panel B: Tikhonov-LSQR | Two-sided (lam={lam:.0e}, lim={budget})", itn, flag_str(istop), f"{err:.6e}", f"{el:.4f}"])
 
-    print("\n--- Full Baseline Comparison (Clean Timings, No Inverse Crime) ---")
+    print("\n--- Full Baseline Comparison (Oracle-Free, Includes Right-Only) ---")
     for r in rows_base:
-        print(f"{r[0]:<50} | itn={r[1]:>3} | {r[2]:<9} | Err={float(r[3]):.4e} | {float(r[4]):.4f}s")
+        print(f"{r[0]:<54} | itn={r[1]:>3} | {r[2]:<10} | Err={float(r[3]):.4e} | {float(r[4]):.4f}s")
 
     with open(OUT_DIR / "baseline_comparison.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["Method", "Iterations", "StopReason", "RelError", "Time_s"])
         w.writerows(rows_base)
 
-    # --- 5-Seed Sensitivity ---
+    # --- 5-Seed Sensitivity (Weak Ito + Strong Ito) ---
     seeds = [42, 101, 202, 303, 404]
-    instances = []
+    instances_weak = []
     for sd in seeds:
         rng_s = np.random.default_rng(sd)
         op_s, _, _, xt_s, _, bn_s, dp_s, _ = build_reference_problem(
             k, p, tau, x_func, phi_func, dphi_func, rng_s, amp2=0.01, rel_noise=5e-4, basis=basis, k_ref=18
         )
         hdp_base = build_two_sided_hdp(op_s, s=S_BASE)
-        instances.append((op_s, xt_s, float(np.linalg.norm(xt_s)), bn_s, hdp_base.w_left, dp_s))
+        instances_weak.append((op_s, xt_s, float(np.linalg.norm(xt_s)), bn_s, hdp_base.w_left, dp_s))
+
+    instances_strong = []
+    for sd in seeds:
+        rng_s = np.random.default_rng(sd)
+        op_s, _, _, xt_s, _, bn_s, dp_s, _ = build_reference_problem(
+            k, p, tau, multiscale_nonsmooth_target, z_f, z_f, rng_s, amp2=0.25, rel_noise=5e-4, basis=basis, k_ref=18
+        )
+        hdp_base = build_two_sided_hdp(op_s, s=0.0)
+        instances_strong.append((op_s, xt_s, float(np.linalg.norm(xt_s)), bn_s, hdp_base.w_left, dp_s))
 
     rows_sens = []
-    print("\n--- 5-Seed Hyperparameter Sensitivity ---")
+    print("\n--- 5-Seed Hyperparameter Sensitivity (Weak & Strong Ito) ---")
 
-    def run_sens(grp: str, lbl: str, s_val: float, ts_val: float, es_val: float):
+    def run_sens(grp: str, lbl: str, inst_list, s_val: float, ts_val: float, es_val: float):
         d_inv = build_sobolev_weights(k, p, s=s_val)
         ms, es = [], []
-        for op_s, xt_s, nx_s, bn_s, wl_s, dp_s in instances:
+        for op_s, xt_s, nx_s, bn_s, wl_s, dp_s in inst_list:
             A_t = LinearOperator(
                 dtype=float, shape=op_s.shape,
                 matvec=lambda y, o=op_s, w=wl_s, d=d_inv: w * o.matvec(d * y),
                 rmatvec=lambda u, o=op_s, w=wl_s, d=d_inv: d * o.rmatvec(w * u),
             )
-            res_s = solve_plsqr_dsc(A_t, wl_s * bn_s, d_inv, dp_s, tau_safe=ts_val, eps_s=es_val, m_max=150)
+            res_s = solve_plsqr_dsc(A_t, wl_s * bn_s, d_inv, dp_s, tau_safe=ts_val, eps_s=es_val, m_max=200)
             ms.append(res_s.m_stop)
             es.append(float(np.linalg.norm(op_s.eval_basis_at_nodes(res_s.c_sol).ravel() - xt_s)) / nx_s)
         mm, msd = float(np.mean(ms)), float(np.std(ms))
         em, esd = float(np.mean(es)), float(np.std(es))
-        print(f"{grp:<8} {lbl:<8} | m*={mm:5.2f}+/-{msd:4.2f} | Err={em:.4e}+/-{esd:.2e}")
+        print(f"{grp:<12} {lbl:<8} | m*={mm:5.2f}+/-{msd:4.2f} | Err={em:.4e}+/-{esd:.2e}")
         rows_sens.append([grp, lbl, f"{mm:.2f}", f"{msd:.2f}", f"{em:.6e}", f"{esd:.6e}"])
 
     for sv in [0.00, 0.10, 0.15, 0.20, 0.25, 0.35]:
-        run_sens("s", f"{sv:.2f}", sv, TAU_SAFE, EPS_S)
+        run_sens("s_weak", f"{sv:.2f}", instances_weak, sv, TAU_SAFE, EPS_S)
     for tv in [1.02, 1.05, 1.10, 1.15, 1.25, 1.40]:
-        run_sens("tau_safe", f"{tv:.2f}", S_BASE, tv, EPS_S)
+        run_sens("tau_safe", f"{tv:.2f}", instances_weak, S_BASE, tv, EPS_S)
     for ev in [1e-4, 5e-4, 1e-3, 5e-3]:
-        run_sens("eps_s", f"{ev:.1e}", S_BASE, TAU_SAFE, ev)
+        run_sens("eps_s", f"{ev:.1e}", instances_weak, S_BASE, TAU_SAFE, ev)
+    for sv in [0.45, 0.50, 0.52, 0.55, 0.60, 0.65, 0.70]:
+        run_sens("s_strong", f"{sv:.2f}", instances_strong, sv, TAU_SAFE, EPS_S)
 
     with open(OUT_DIR / "sensitivity_analysis.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
