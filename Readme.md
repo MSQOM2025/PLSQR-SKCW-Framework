@@ -37,10 +37,4 @@ Matrix-free Krylov regularization for large-scale inverse delayed stochastic It√
 ```bash
 pip install numpy scipy matplotlib
 
-## Requirements
 
-- Python $\ge 3.10$ (tested on Python 3.13)
-- `numpy`, `scipy`, `matplotlib`
-
-```bash
-pip install numpy scipy matplotlib
